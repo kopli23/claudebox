@@ -92,36 +92,106 @@ This is not about style preference - shortcuts with `set -e` WILL break the scri
 
 ## Common Development Commands
 
-When working on ClaudeBox, ensure Bash 3.2 compatibility by running the test scripts in the tests directory and checking for common incompatibilities.
+```bash
+# Run the app straight from a checkout (no install needed)
+./main.sh <command>                    # e.g. ./main.sh profiles, ./main.sh info
+
+# Bash 3.2 compatibility test suite (13 tests) - run after touching lib/config.sh
+# or anything profile-related
+cd tests && ./test_bash32_compat.sh
+
+# Same suite, executed inside a real Bash 3.2 container (requires Docker) -
+# the definitive check since macOS ships Bash 3.2
+cd tests && ./test_in_bash32_docker.sh
+
+# Lint - CI runs ShellCheck on these exact targets, match it locally
+shellcheck -x main.sh
+shellcheck -x lib/*.sh
+
+# Build the self-extracting installer (dist/claudebox.run + dist/claudebox-<version>.tar.gz)
+bash .builder/build.sh
+
+# Force a full image rebuild for the current project (bypasses layer-checksum cache)
+./main.sh rebuild
+```
+
+There is no separate "build" step for everyday development - `main.sh` *is* the
+program. Docker images are built on demand the first time a command needs one
+(see `build_docker_image()` in `main.sh`), so most iteration is: edit a `lib/*.sh`
+file, then re-run `./main.sh <command>` from a test project directory.
 
 ## High-Level Architecture
 
-ClaudeBox is a modular Bash application that creates isolated Docker environments for Claude CLI:
+ClaudeBox is a modular Bash application that creates per-project, per-slot Docker
+environments for the Claude CLI. `main.sh` is the **only** entry point (the
+installed symlink at `~/.local/bin/claudebox` points back to it); there is no
+`claudebox.sh`.
 
-1. **Entry Point**: `claudebox.sh` - Main script handling command parsing and orchestration
-2. **Library Modules** (in `lib/`):
-   - `common.sh` - Shared utilities, logging, and error handling
-   - `docker.sh` - Docker operations, image building, container management
-   - `config.sh` - Configuration loading/saving, ~/.claudebox structure
-   - `project.sh` - Per-project isolation, environment switching
-   - `profile.sh` - Development profile system (20+ language stacks)
-   - `firewall.sh` - Network isolation and allowlist management
+1. **Entry point (`main.sh`)** - sources every `lib/*.sh` module (in a fixed
+   order: `cli, common, env, os, state, project, docker, config, commands,
+   welcome, preflight`), then runs a linear `main()`: parse CLI → check/install
+   Docker → build the shared `claudebox-core` image on first run → init the
+   project dir → build/rebuild the per-project image if profiles or Docker
+   build files changed → dispatch the command or launch Claude in a container.
 
-3. **Template System**:
-   - `templates/Dockerfile.template` - Base container definition
-   - `templates/dockerignore.template` - Docker build exclusions
-   - Templates use `{{VARIABLE}}` substitution pattern
+2. **CLI parsing - four-bucket architecture (`lib/cli.sh`)**: `parse_cli_args()`
+   is the single source of truth for argument handling. Every argument lands in
+   exactly one bucket, defined as flat arrays for Bash 3.2 compatibility:
+   - `HOST_ONLY_FLAGS` (`--verbose`, `rebuild`) - affect the host script only
+   - `CONTROL_FLAGS` (`--enable-sudo`, `--disable-firewall`) - passed into the container
+   - `SCRIPT_COMMANDS` - ClaudeBox's own subcommands (`shell`, `create`, `profile`, `info`, ...)
+   - everything else - pass-through args forwarded to the `claude` CLI inside the container
+   `get_command_requirements()` then classifies the resolved command as `none`
+   (pure host command, e.g. `profiles`), `image` (needs `IMAGE_NAME` but not a
+   running container, e.g. `info`), or `docker` (needs a built image and a
+   running container).
 
-4. **Profile Architecture**:
-   - Function-based system (not arrays) for Bash 3.2 compatibility
-   - Profiles defined in `claudebox.sh` via `get_profile_*` functions
-   - Dependency resolution (e.g., C depends on build-tools)
-   - Intelligent Docker layer caching for efficient builds
+3. **Command modules (`lib/commands.sh` + `lib/commands.*.sh`)**: `commands.sh`
+   is a loader/reference that sources the module files and defines
+   `dispatch_command()`, the single switch statement that routes a parsed
+   `CLI_SCRIPT_COMMAND` to its `_cmd_*` handler (unknown commands fall through
+   to `_forward_to_container`, i.e. passed straight to `claude`). Modules:
+   - `commands.core.sh` - `help`, `shell`, `update`
+   - `commands.profile.sh` - `profiles`, `profile`, `add`, `remove`, `install`
+   - `commands.slot.sh` - `create`, `slots`, `slot`, `revoke`
+   - `commands.info.sh` - `info`, `projects`, `allowlist`
+   - `commands.clean.sh` - `clean`, `undo`, `redo`
+   - `commands.system.sh` - `save`, `unlink`, `rebuild`, `tmux`, `project`
 
-5. **Multi-Slot Container System**:
-   - Supports parallel OAuth flows and multiple instances
-   - Slot detection and management in `lib/docker.sh`
-   - Dynamic port allocation for concurrent containers
+4. **Profile system (`lib/config.sh`)**: function-based (not arrays) for Bash
+   3.2 compatibility. Each profile is a `get_profile_<name>()` function (e.g.
+   `get_profile_python`, `get_profile_rust`) returning the Dockerfile
+   `RUN`/`ENV` lines for that stack; `get_all_profile_names()`,
+   `profile_exists()`, and `get_profile_description()` round out the registry.
+   `_read_ini`/`read_profile_section` read/write each project's
+   `profiles.ini`. Project profile selections are Docker-relevant except
+   `python`/`ml`/`datascience`, which only affect the venv, not image layers
+   (see the hashing logic in `main.sh`'s `build_docker_image()`).
+
+5. **Docker image build (no `templates/Dockerfile.template`)**: Dockerfiles
+   live in `build/Dockerfile` (shared `claudebox-core` base image, built once)
+   and `build/Dockerfile.project` (per-project image, `FROM claudebox-core`).
+   `main.sh` substitutes the whole-line placeholders `{{PROFILE_INSTALLATIONS}}`
+   and `{{LABELS}}` via `awk` - there is no generic `{{VARIABLE}}` templating
+   engine. `templates/` only holds `tmux.conf`; it is not a Dockerfile template
+   directory. Rebuild decisions compare a checksum of Docker-affecting
+   profiles and build-file checksums (`needs_docker_rebuild`,
+   `save_docker_layer_checksums` in `lib/docker.sh`/`lib/state.sh`) against
+   labels baked into the current image, so unrelated profile changes (e.g.
+   toggling `python`) don't force a rebuild.
+
+6. **Multi-slot container system (`lib/project.sh`)**: each project directory
+   is hashed (CRC32-based, `lib/project-fixed.sh` has the Mac/Linux-portable
+   CRC32 implementation) into a parent folder under `~/.claudebox/projects/`.
+   Within that parent, numbered "slots" (starting at 1) hold independent
+   container auth state so multiple authenticated Claude sessions can run
+   against the same project concurrently - see `create_container`,
+   `find_ready_slot`, `find_inactive_slot`, `get_slot_dir` and the design
+   rules under "CRITICAL DESIGN DECISIONS" below. `lib/docker.sh` handles the
+   actual `docker run`/`docker build` calls (`run_claudebox_container`,
+   `run_docker_build`). The deep design rationale is written up in
+   `docs/slot-management-system.md` and `docs/checksum-and-naming-system.md` -
+   read those before changing slot or hashing logic.
 
 ## Technical Expertise Required
 
@@ -212,18 +282,49 @@ IFS=$'\n\t'
 
 ## 4  Modular Structure
 
+This is ClaudeBox's actual current layout - keep it in sync when files move:
+
 ```text
-project/
-├── bin/          # thin CLI entrypoints that delegate work
-├── lib/          # sourceable function libraries
-├── test/         # Bats tests
-├── docs/CLAUDE.md  ← YOU ARE HERE
-└── shellcheckrc   # shared lint config
+claudebox/
+├── main.sh                 # Entry point; sources lib/* in order and runs main()
+├── lib/                    # Sourceable function libraries (flat, no subdirs)
+│   ├── cli.sh                # Four-bucket arg parser (single source of truth)
+│   ├── common.sh              # Colors, cecho/logo helpers, shared utilities
+│   ├── env.sh                   # Immutable/rarely-changing env vars
+│   ├── os.sh                     # Host OS detection (Darwin/Linux)
+│   ├── state.sh                   # Symlink maintenance, checksum bookkeeping
+│   ├── project.sh                  # Slot system, CRC32 hashing, project folders
+│   ├── project-fixed.sh              # Portable CRC32 (no xxd) for Mac/Linux
+│   ├── docker.sh                      # Docker checks, container run, image build
+│   ├── config.sh                       # INI helpers + get_profile_* registry
+│   ├── commands.sh                      # Module loader + dispatch_command()
+│   ├── commands.core.sh                  # help, shell, update
+│   ├── commands.profile.sh                # profiles, profile, add, remove, install
+│   ├── commands.slot.sh                    # create, slots, slot, revoke
+│   ├── commands.info.sh                     # info, projects, allowlist
+│   ├── commands.clean.sh                     # clean, undo, redo
+│   ├── commands.system.sh                     # save, unlink, rebuild, tmux, project
+│   ├── preflight.sh                            # Pre-flight validation before Docker
+│   ├── welcome.sh                               # First-run welcome screens
+│   └── tools-report.sh                           # Generates ~/.claudebox/tooling.md
+├── build/                   # Docker build inputs (NOT "templates/")
+│   ├── Dockerfile             # Shared claudebox-core base image
+│   ├── Dockerfile.project      # Per-project image, FROM claudebox-core
+│   ├── docker-entrypoint         # Container entrypoint script
+│   ├── init-firewall               # iptables allowlist setup
+│   └── allowlist                    # Default firewall allowlist template
+├── templates/tmux.conf      # The only file actually under templates/
+├── tests/                   # Bash 3.2 compatibility test scripts (not Bats)
+├── docs/                    # Design docs (slot system, checksums, CLI plan)
+└── .builder/build.sh        # Packages the repo into dist/claudebox.run
 ```
 
-* **One function = one file** under `lib/`, sourced only when used (lazy‑load). ([slatecave.net][17])
-* Globals are `readonly` and **UPPER\_SNAKE\_CASE**; locals are `lower_snake_case`. ([google.github.io][5])
+* **One concern = one file** under `lib/`; every file is sourced unconditionally
+  by `main.sh` (no lazy-load) since nearly every command needs the full set.
+* Globals are `readonly` and **UPPER\_SNAKE\_CASE**; locals are `lower_snake_case`.
 * Never mutate imported variables; pass via arguments.
+* This repo has no `bin/`, no `test/` (it's `tests/`), and no `shellcheckrc` -
+  don't reintroduce those paths from habit.
 
 ---
 
